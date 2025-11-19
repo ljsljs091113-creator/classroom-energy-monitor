@@ -1,0 +1,195 @@
+let model = null;
+let webcamStream = null;
+let isMonitoring = false;
+let predictionInterval = null;
+let lastAlertTime = 0;
+let alertHistory = [];
+let notificationEnabled = false;
+
+function showMessage(msg, type) {
+    const el = document.getElementById('statusMessage');
+    el.className = 'status-message status-' + type;
+    el.textContent = msg;
+    el.classList.remove('hidden');
+    console.log('[' + type.toUpperCase() + '] ' + msg);
+}
+
+async function requestNotificationPermission() {
+    if ('Notification' in window && Notification.permission !== 'granted') {
+        const permission = await Notification.requestPermission();
+        notificationEnabled = permission === 'granted';
+        if (permission === 'granted') {
+            showMessage('알림 권한이 허용되었습니다', 'success');
+        }
+        return permission === 'granted';
+    }
+    return Notification.permission === 'granted';
+}
+
+function playAlertSound() {
+    try {
+        const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        const oscillator = audioContext.createOscillator();
+        const gainNode = audioContext.createGain();
+        
+        oscillator.connect(gainNode);
+        gainNode.connect(audioContext.destination);
+        
+        oscillator.frequency.value = 800;
+        oscillator.type = 'sine';
+        gainNode.gain.setValueAtTime(0.3, audioContext.currentTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.5);
+        
+        oscillator.start(audioContext.currentTime);
+        oscillator.stop(audioContext.currentTime + 0.5);
+    } catch (e) {
+        console.error('소리 재생 실패:', e);
+    }
+}
+
+function sendAlert(prediction) {
+    const now = Date.now();
+    if (now - lastAlertTime < 3600000) {
+        console.log('알림 대기 중 (1시간 이내)');
+        return;
+    }
+    
+    lastAlertTime = now;
+    
+    const alertData = {
+        time: new Date().toLocaleTimeString('ko-KR'),
+        confidence: (prediction.probability * 100).toFixed(1),
+        message: '교실에 불이 켜져 있지만 사람이 없습니다!'
+    };
+    
+    alertHistory.unshift(alertData);
+    if (alertHistory.length > 10) alertHistory.pop();
+    updateAlertList();
+    
+    if (notificationEnabled) {
+        new Notification('⚠️ 에너지 낭비 감지!', {
+            body: alertData.message + '\n신뢰도: ' + alertData.confidence + '%',
+            requireInteraction: true,
+            icon: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text y=".9em" font-size="90">⚡</text></svg>'
+        });
+    }
+    
+    playAlertSound();
+    showMessage('알림 전송! (신뢰도: ' + alertData.confidence + '%)', 'error');
+}
+
+function updateAlertList() {
+    const alertList = document.getElementById('alertList');
+    if (alertHistory.length === 0) {
+        alertList.innerHTML = '<div class="empty-state"><div class="empty-icon">⚠️</div><p>아직 감지된 알림이 없습니다</p><p style="font-size: 12px; margin-top: 8px;">알림은 1시간에 한 번만 전송됩니다</p></div>';
+    } else {
+        alertList.innerHTML = alertHistory.map(function(alert) {
+            return '<div class="alert-item"><div class="alert-title">⚠️ 에너지 낭비 감지</div><div class="alert-message">' + alert.message + '</div><div class="alert-time">' + alert.time + ' • 신뢰도: ' + alert.confidence + '%</div></div>';
+        }).join('');
+    }
+}
+
+document.getElementById('loadModelBtn').addEventListener('click', async function() {
+    const url = document.getElementById('modelUrl').value.trim();
+    if (!url) {
+        showMessage('모델 URL을 입력해주세요', 'error');
+        return;
+    }
+
+    try {
+        showMessage('모델 로드 중...', 'info');
+        const modelURL = url.endsWith('/') ? url + 'model.json' : url + '/model.json';
+        const metadataURL = url.endsWith('/') ? url + 'metadata.json' : url + '/metadata.json';
+        
+        model = await tmImage.load(modelURL, metadataURL);
+        document.getElementById('modelStatus').classList.remove('hidden');
+        showMessage('모델 로드 완료! (클래스 수: ' + model.getTotalClasses() + ')', 'success');
+    } catch (error) {
+        showMessage('모델 로드 실패: ' + error.message, 'error');
+        console.error(error);
+    }
+});
+
+async function predict() {
+    if (!model || !webcamStream) return;
+
+    try {
+        const video = document.getElementById('webcam');
+        const predictions = await model.predict(video);
+        
+        const maxPrediction = predictions.reduce(function(max, pred) {
+            return pred.probability > max.probability ? pred : max;
+        });
+        
+        document.getElementById('prediction').classList.remove('hidden');
+        document.getElementById('predictionClass').textContent = maxPrediction.className;
+        document.getElementById('predictionConfidence').textContent = '신뢰도: ' + (maxPrediction.probability * 100).toFixed(1) + '%';
+        
+        const bar = document.getElementById('predictionBar');
+        bar.style.width = (maxPrediction.probability * 100) + '%';
+        
+        const isAlert = maxPrediction.className.includes('빈교실') && maxPrediction.className.includes('불켜짐');
+        bar.className = 'progress-fill ' + (isAlert ? 'progress-red' : 'progress-green');
+        
+        if (isAlert && maxPrediction.probability > 0.7) {
+            console.log('⚠️ 에너지 낭비 감지!', maxPrediction);
+            sendAlert(maxPrediction);
+        }
+    } catch (error) {
+        console.error('예측 에러:', error);
+    }
+}
+
+document.getElementById('toggleMonitoringBtn').addEventListener('click', async function() {
+    if (!model) {
+        showMessage('먼저 티처블머신 모델을 로드해주세요!', 'error');
+        return;
+    }
+
+    const btn = document.getElementById('toggleMonitoringBtn');
+    
+    if (!isMonitoring) {
+        try {
+            showMessage('웹캠 시작 중...', 'info');
+            webcamStream = await navigator.mediaDevices.getUserMedia({ 
+                video: { width: 640, height: 480 } 
+            });
+            
+            const video = document.getElementById('webcam');
+            video.srcObject = webcamStream;
+            
+            document.getElementById('noCamera').classList.add('hidden');
+            
+            await requestNotificationPermission();
+            
+            isMonitoring = true;
+            btn.textContent = '⏹ 모니터링 중지';
+            btn.className = 'btn btn-danger btn-full';
+            
+            showMessage('모니터링 시작 - 2초마다 분석 중...', 'success');
+            predictionInterval = setInterval(predict, 2000);
+        } catch (error) {
+            showMessage('웹캠 접근 실패: ' + error.message, 'error');
+            console.error(error);
+        }
+    } else {
+        if (webcamStream) {
+            webcamStream.getTracks().forEach(function(track) { track.stop(); });
+            webcamStream = null;
+        }
+        
+        if (predictionInterval) {
+            clearInterval(predictionInterval);
+            predictionInterval = null;
+        }
+        
+        document.getElementById('noCamera').classList.remove('hidden');
+        document.getElementById('prediction').classList.add('hidden');
+        
+        isMonitoring = false;
+        btn.textContent = '▶ 모니터링 시작';
+        btn.className = 'btn btn-success btn-full';
+        
+        showMessage('모니터링 중지됨', 'info');
+    }
+});
